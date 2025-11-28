@@ -2,7 +2,7 @@
 
 client_id = "1c53415739966a45d76852f2cbd20635"
 name = "Deskribe-AI"
-application_url = "https://lady-finances-gmbh-angle.trycloudflare.com"
+application_url = "https://rewards-need-gerald-soonest.trycloudflare.com"
 embedded = true
 
 [build]
@@ -24,4 +24,4 @@ api_version = "2026-01"
 scopes = "write_products"
 
 [auth]
-redirect_urls = [ "https://lady-finances-gmbh-angle.trycloudflare.com/api/auth" ]
+redirect_urls = [ "https://rewards-need-gerald-soonest.trycloudflare.com/api/auth" ]
