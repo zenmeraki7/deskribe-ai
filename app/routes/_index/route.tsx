@@ -1,59 +1,107 @@
-import type { LoaderFunctionArgs } from "@remix-run/node";
-import { redirect } from "@remix-run/node";
-import { Form, useLoaderData } from "@remix-run/react";
-import { login } from "../../shopify.server";
+// app/routes/app.tsx
 
-import "./styles.module.css";
+import type {
+  LoaderFunctionArgs,
+  HeadersFunction,
+} from "@remix-run/node";
+import {
+  Outlet,
+  useLoaderData,
+  useRouteError,
+  Link,
+} from "@remix-run/react";
 
+import {
+  AppProvider as PolarisProvider,
+  Frame,
+  TopBar,
+  Navigation,
+} from "@shopify/polaris";
 
-export const loader = async ({ request }: LoaderFunctionArgs) => {
-  const url = new URL(request.url);
+import polarisStyles from "@shopify/polaris/build/esm/styles.css?url";
+import { AppProvider as ShopifyAppBridgeProvider } from "@shopify/shopify-app-remix/react";
+import { NavMenu } from "@shopify/app-bridge-react";
 
-  if (url.searchParams.get("shop")) {
-    throw redirect(`/app?${url.searchParams.toString()}`);
-  }
+import { authenticate } from "../../shopify.server";
+import { boundary } from "@shopify/shopify-app-remix/server";
 
-  return { showForm: Boolean(login) };
-};
+// ----------------------
+// LINKS
+// ----------------------
+export const links = () => [
+  { rel: "stylesheet", href: polarisStyles },
+];
 
+// ----------------------
+// LOADER
+// ----------------------
+export async function loader({ request }: LoaderFunctionArgs) {
+  await authenticate.admin(request);
 
+  return {
+    apiKey: process.env.SHOPIFY_API_KEY ?? "",
+    host: new URL(request.url).searchParams.get("host") ?? "",
+  };
+}
+
+// ----------------------
+// COMPONENT
+// ----------------------
 export default function App() {
-  const { showForm } = useLoaderData<typeof loader>();
+  const { apiKey, host } = useLoaderData<typeof loader>();
 
   return (
-    <div >
-      <div >
-        <h1 >A short heading about [your app]</h1>
-        <p >
-          A tagline about [your app] that describes your value proposition.
-        </p>
-        {showForm && (
-          <Form  method="post" action="/auth/login">
-            <label >
-              <span>Shop domain</span>
-              <input  type="text" name="shop" />
-              <span>e.g: my-shop-domain.myshopify.com</span>
-            </label>
-            <button  type="submit">
-              Log in
-            </button>
-          </Form>
-        )}
-        <ul>
-          <li>
-            <strong>Product feature</strong>. Some detail about your feature and
-            its benefit to your customer.
-          </li>
-          <li>
-            <strong>Product feature</strong>. Some detail about your feature and
-            its benefit to your customer.
-          </li>
-          <li>
-            <strong>Product feature</strong>. Some detail about your feature and
-            its benefit to your customer.
-          </li>
-        </ul>
-      </div>
-    </div>
+    <ShopifyAppBridgeProvider
+      isEmbeddedApp
+      apiKey={apiKey}
+      host={host}
+    >
+      <PolarisProvider>
+        <Frame
+          navigation={
+            <Navigation location="/">
+              <Navigation.Section
+                title="Based Descriptions"
+                items={[
+                  {
+                    label: "Home",
+                    url: "/app",
+                  },
+                  {
+                    label: "History",
+                    url: "/app/history",
+                  },
+                ]}
+              />
+            </Navigation>
+          }
+          topBar={<TopBar showNavigationToggle />}
+        >
+          {/* Shopify App Bridge Mobile Nav Menu */}
+          <NavMenu>
+            <Link to="/app" rel="home">
+              Home
+            </Link>
+            <Link to="/app/history">History</Link>
+          </NavMenu>
+
+          {/* Main Content */}
+          <Outlet />
+        </Frame>
+      </PolarisProvider>
+    </ShopifyAppBridgeProvider>
   );
 }
+
+// ----------------------
+// ERROR BOUNDARY
+// ----------------------
+export function ErrorBoundary() {
+  return boundary.error(useRouteError());
+}
+
+// ----------------------
+// HEADERS
+// ----------------------
+export const headers: HeadersFunction = (headersArgs) =>
+  boundary.headers(headersArgs);

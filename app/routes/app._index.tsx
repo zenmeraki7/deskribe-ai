@@ -1,356 +1,396 @@
-import React, { useState } from "react";
+// app/routes/app._index.tsx
 import {
-  Sparkles,
-  Save,
-  ShoppingBag,
-  Check,
-  Copy,
-  Terminal,
-  Sliders,
-  AlignLeft,
-  List,
-  Share2,
-  Zap,
-  Hash,
-  X
-} from "lucide-react";
+  json,
+  defer,
+  type LoaderFunctionArgs,
+  type ActionFunctionArgs,
+} from "@remix-run/node";
 
-import type { LoaderFunctionArgs } from "@remix-run/node";
-import { json } from "@remix-run/node";
+import {
+  useLoaderData,
+  Await,
+  useFetcher,
+} from "@remix-run/react";
+
+import {
+  Page,
+  Card,
+  Text,
+  TextField,
+  Button,
+  BlockStack,
+  InlineStack,
+  Spinner,
+  Frame,
+  Badge,
+} from "@shopify/polaris";
+
+import { Suspense, useState, useCallback } from "react";
 import { authenticate } from "../shopify.server";
-import { useLoaderData } from "@remix-run/react";
-import "../styles/app.css";
+// import { getProductsPage } from "../services/products.server";
+import { deepseek } from "../services/deepseek.server";
+import { sanitize } from "isomorphic-dompurify";
 
-export const loader = async ({ request }: LoaderFunctionArgs) => {
+// ------------------------------
+// LOADER: Streaming + Pagination
+// ------------------------------
+export async function loader({ request }: LoaderFunctionArgs) {
   const { admin } = await authenticate.admin(request);
 
-  const response = await admin.graphql(
-    `#graphql
-    query GetProducts {
-      products(first: 20) {
-        nodes {
-          id
-          title
-          description
-          metafields(first:10){
-            edges {
-              node {
-                key
-                namespace
+  const url = new URL(request.url);
+  const cursor = url.searchParams.get("cursor");
+
+  const productsPromise = getProductsPage(admin, cursor);
+
+  return defer({
+    products: productsPromise,
+  });
+}
+
+// ------------------------------
+// ACTION: AI generation + save
+// ------------------------------
+export async function action({ request }: ActionFunctionArgs) {
+  const { admin, session } = await authenticate.admin(request);
+  const form = await request.formData();
+
+  const type = form.get("type");
+
+// -----------------------------------------
+// MULTI-BATCH GENERATION
+// -----------------------------------------
+if (type === "batch-generate") {
+  const productIds = form.getAll("productIds[]");
+  const vibe = form.get("vibe");
+  const format = form.get("format");
+  const keywords = form.get("keywords");
+  const includeSocials = form.get("includeSocials") === "true";
+
+  const results = [];
+
+  for (const id of productIds) {
+    try {
+      // 1. Fetch product context
+      const ctx = await admin.graphql(
+        `#graphql
+        query($id: ID!) {
+          product(id: $id) {
+            id
+            title
+            description
+            metafields(first: 10) {
+              edges {
+                node {
+                  key
+                  value
+                }
               }
             }
           }
         }
-      }
-    }`
-  );
+      `,
+        { variables: { id } }
+      );
 
-  const data = await response.json();
-  return json({ products: data.data?.products?.nodes ?? [] });
-};
+      const data = await ctx.json();
+      const product = data.data.product;
 
-// Spinner
-const LoadingSpinner = () => (
-  <svg className="spinner" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-    <circle className="spinner-bg" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-    <path className="spinner-fg" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-  </svg>
-);
+      // 2. Generate via custom DeepSeek service
+      const ai = await deepseek.generateDescription({
+        product,
+        vibe,
+        format,
+        keywords,
+        includeSocials,
+        shop: session.shop,
+      });
+
+      ai.description = deepseek.sanitizeHTML(ai.description);
+
+      results.push({
+        id,
+        title: product.title,
+        description: ai.description,
+        socials: ai.socials,
+        status: "ok",
+      });
+    } catch (err) {
+      results.push({
+        id,
+        status: "error",
+        error: err.message,
+      });
+    }
+  }
+
+  return json({ ok: true, results });
+}
+}
+
+// ------------------------------
+// COMPONENT
+// ------------------------------
 
 export default function Dashboard() {
-  const PRODUCTS = useLoaderData<typeof loader>().products;
+  const loaderData = useLoaderData<typeof loader>();
+  const fetcher = useFetcher();
 
   const [selectedProduct, setSelectedProduct] = useState<any>(null);
-  const [searchTerm, setSearchTerm] = useState("");
+  const [toast, setToast] = useState<string | null>(null);
 
+  // Generator config
   const [vibe, setVibe] = useState("edgy");
   const [format, setFormat] = useState("paragraph");
   const [keywords, setKeywords] = useState("");
   const [includeSocials, setIncludeSocials] = useState(false);
+  const [search, setSearch] = useState("");
+  const [selectedMany, setSelectedMany] = useState<any[]>([]);
 
-  const [generatedContent, setGeneratedContent] = useState<any>(null);
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
 
-  const handleProductSelect = (product: any) => {
-    setSelectedProduct(product);
-    setGeneratedContent(null);
-  };
+  const generating = fetcher.state === "submitting" && fetcher.formData?.get("type") === "generate";
+  const saving = fetcher.state === "submitting" && fetcher.formData?.get("type") === "save";
 
-  // Filtering logic
-  const filteredProducts = PRODUCTS.filter((p, index) => {
-    const match = p.title.toLowerCase().includes(searchTerm.toLowerCase());
+  // Filter products local
+  const filterProducts = useCallback((products: any[]) => {
+    if (!search.trim()) return products.slice(0, 5);
+    return products.filter((p) => p.title.toLowerCase().includes(search.toLowerCase()));
+  }, [search]);
 
-    // default: show first 5 if no search
-    if (searchTerm.trim() === "") return index < 5;
+  // Trigger AI
+  const runBatchGenerate = () => {
+  const form = new FormData();
+  form.append("type", "batch-generate");
 
-    return match;
+  selectedMany.forEach((p) => {
+    form.append("productIds[]", p.id);
   });
 
-  // Generate Mock Content
-  const handleGenerate = () => {
-    if (!selectedProduct) return;
-    setIsGenerating(true);
-    setGeneratedContent(null);
+  form.append("vibe", vibe);
+  form.append("format", format);
+  form.append("keywords", keywords);
+  form.append("includeSocials", includeSocials.toString());
 
-    setTimeout(() => {
-      const html =
-        format === "bullets"
-          ? `<ul>
-              <li><strong>Bold:</strong> This ${selectedProduct.title} features ${keywords || "premium specs"}.</li>
-              <li><strong>Design:</strong> Built for performance.</li>
-            </ul>`
-          : `<p>The ${selectedProduct.title} is designed with ${keywords || "high-quality materials"} for unbeatable value.</p>`;
+  fetcher.submit(form, { method: "POST" });
+};
 
-      const socials = includeSocials
-        ? {
-            twitter: `Just tried ${selectedProduct.title}. Game changer. 🚀`,
-            instagram: `Upgrade time.\n.\n#${vibe} #dailycarry`
-          }
-        : null;
 
-      setGeneratedContent({ description: html, socials });
-      setIsGenerating(false);
-    }, 1500);
-  };
+  // Save HTML
+  const runSave = () => {
+    const form = new FormData();
+    form.append("type", "save");
+    form.append("productId", selectedProduct.id);
+    form.append("html", fetcher.data?.description ?? "");
+    fetcher.submit(form, { method: "POST" });
 
-  const handleSave = () => {
-    if (!generatedContent) return;
-    setIsSaving(true);
-
-    setTimeout(() => {
-      setIsSaving(false);
-      setToast("Product updated successfully");
-      setTimeout(() => setToast(null), 2500);
-    }, 1000);
+    setToast("Saved successfully!");
+    setTimeout(() => setToast(null), 2500);
   };
 
   return (
-    <div className="dashboard-container">
-      <div className="dashboard-wrapper">
+    <Frame>
+      <Page title="Based Descriptions">
+        <div className="bd-app">
 
-        {/* Header */}
-        <div className="dashboard-header">
-          <div className="header-title">
-            <Terminal className="header-icon" size={28} />
-            <h1>Based Descriptions</h1>
-          </div>
-        </div>
+          <div className="bd-app__wrapper">
 
-        <div className="dashboard-grid">
+            {/* ---------------- LEFT PANEL ---------------- */}
+            <div>
+              {/* Product List Card */}
+              <Card>
+                <BlockStack gap="400">
+                  <Text as="p" variant="headingMd">Select a Product</Text>
 
-          {/* LEFT COLUMN */}
-          <div className="dashboard-main">
+                  <TextField
+                    label="Search"
+                    value={search}
+                    autoComplete="off"
+                    onChange={setSearch}
+                  />
 
-            {/* 🟦 PRODUCT TABLE — replaces Target Product card */}
-            <div className="product-table-card">
-              <h2>Select a Product</h2>
+                  <Suspense fallback={<Spinner />}>
+                    <Await resolve={loaderData.products}>
+                      {({ products, nextCursor }) => {
+                        const filtered = filterProducts(products);
 
-              <input
-                type="text"
-                className="product-search-input"
-                placeholder="Search products..."
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-              />
+                        return (
+                          <BlockStack gap="200">
+                            {/* MULTI SELECT TABLE */}
+<table className="bd-table">
+  <thead>
+    <tr>
+      <th>
+        <input
+          type="checkbox"
+          onChange={(e) => {
+            if (e.target.checked) {
+              setSelectedMany(filtered); // Select all
+            } else {
+              setSelectedMany([]);
+            }
+          }}
+        />
+      </th>
+      <th>Product</th>
+      <th>Metafields</th>
+    </tr>
+  </thead>
 
-              <table className="product-table">
-                <thead>
-                  <tr>
-                    <th>Product</th>
-                    <th>Metafields</th>
-                  </tr>
-                </thead>
+  <tbody>
+    {filtered.map((p) => {
+      const checked = selectedMany.some((x) => x.id === p.id);
 
-                <tbody>
-                  {filteredProducts.length === 0 ? (
-                    <tr>
-                      <td colSpan={2} className="no-results">No products found</td>
-                    </tr>
-                  ) : (
-                    filteredProducts.map((p) => (
-                      <tr
-                        key={p.id}
-                        className={`product-row ${selectedProduct?.id === p.id ? "selected-product-row" : ""}`}
-                        onClick={() => handleProductSelect(p)}
-                      >
-                        <td>{p.title}</td>
-                        <td>{p.metafields.edges.length}</td>
-                      </tr>
-                    ))
+      return (
+        <tr key={p.id}>
+          <td>
+            <input
+              type="checkbox"
+              checked={checked}
+              onChange={() => {
+                if (checked) {
+                  setSelectedMany(selectedMany.filter((x) => x.id !== p.id));
+                } else {
+                  setSelectedMany([...selectedMany, p]);
+                }
+              }}
+            />
+          </td>
+          <td>{p.title}</td>
+          <td>{p.metafields?.edges?.length ?? 0}</td>
+        </tr>
+      );
+    })}
+  </tbody>
+</table>
+
+                            {nextCursor && (
+                              <Button url={`?cursor=${nextCursor}`} fullWidth>
+                                Load more
+                              </Button>
+                            )}
+                          </BlockStack>
+                        );
+                      }}
+                    </Await>
+                  </Suspense>
+
+                  {selectedProduct && (
+                    <Text as="p" tone="subdued">
+                      Selected: <strong>{selectedProduct.title}</strong>
+                    </Text>
                   )}
-                </tbody>
-              </table>
+                </BlockStack>
+              </Card>
 
-              {selectedProduct && (
-                <div className="selected-product-info">
-                  <h4>Selected Product:</h4>
-                  <p>{selectedProduct.title}</p>
-                </div>
-              )}
-            </div>
+              {/* Configuration Card */}
+              <Card>
+                <BlockStack gap="400">
+                  <Text as="p" variant="headingMd">Configuration</Text>
 
-            {/* CONFIGURATION */}
-            <div className="config-card">
-              <h2>Configuration</h2>
+                  {/* Vibe */}
+                  <InlineStack gap="200">
+                    <Button pressed={vibe === "edgy"} onClick={() => setVibe("edgy")}>
+                      Edgy
+                    </Button>
+                    <Button pressed={vibe === "minimalist"} onClick={() => setVibe("minimalist")}>
+                      Minimalist
+                    </Button>
+                    <Button pressed={vibe === "roast"} onClick={() => setVibe("roast")}>
+                      Real Talk
+                    </Button>
+                  </InlineStack>
 
-              <div className="config-options">
+                  {/* Format */}
+                  <TextField
+                    label="Format (paragraph/bullets)"
+                    value={format}
+                    onChange={setFormat}
+                  />
 
-                {/* Vibe */}
-                <div className="config-vibe">
-                  <label>
-                    <Sliders size={14} /> Vibe Check
-                  </label>
-                  <div className="vibe-options">
-                    {["edgy", "minimalist", "roast"].map((v) => (
-                      <button
-                        key={v}
-                        className={`vibe-btn ${vibe === v ? "vibe-selected" : ""}`}
-                        onClick={() => setVibe(v)}
-                      >
-                        {v === "roast" ? "Real Talk" : v}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                  {/* SEO Keywords */}
+                  <TextField
+                    label="SEO Keywords"
+                    value={keywords}
+                    onChange={setKeywords}
+                    autoComplete="off"
+                  />
 
-                {/* Format + Keywords */}
-                <div className="config-format-keywords">
-                  <div className="config-format">
-                    <label>
-                      <AlignLeft size={14} /> Format
-                    </label>
-
-                    <div className="format-select-wrapper">
-                      <select
-                        value={format}
-                        onChange={(e) => setFormat(e.target.value)}
-                        className="format-select"
-                      >
-                        <option value="paragraph">Paragraph</option>
-                        <option value="bullets">Bullet Points</option>
-                      </select>
-                      <List size={14} className="format-icon" />
-                    </div>
-                  </div>
-
-                  <div className="config-keywords">
-                    <label>
-                      <Hash size={14} /> SEO Keywords
-                    </label>
-                    <input
-                      type="text"
-                      value={keywords}
-                      onChange={(e) => setKeywords(e.target.value)}
-                      placeholder="e.g. organic, waterproof"
-                      className="keywords-input"
-                    />
-                  </div>
-                </div>
-
-                {/* Socials + Generate */}
-                <div className="config-footer">
-                  <label className="socials-checkbox">
-                    <div
-                      className={`checkbox ${includeSocials ? "checked" : ""}`}
+                  {/* Socials + Generate */}
+                  <InlineStack gap="200">
+                    <Button
+                      pressed={includeSocials}
                       onClick={() => setIncludeSocials(!includeSocials)}
                     >
-                      {includeSocials && <Check size={12} />}
-                    </div>
-                    Generate Social Media Posts
-                  </label>
+                      Include Social Posts
+                    </Button>
 
-                  <button
-                    onClick={handleGenerate}
-                    disabled={!selectedProduct || isGenerating}
-                    className={`generate-btn ${!selectedProduct ? "disabled" : ""}`}
-                  >
-                    {isGenerating ? <LoadingSpinner /> : <Sparkles size={16} />}
-                    <span>{isGenerating ? "Writing Copy..." : "Generate Content"}</span>
-                  </button>
-                </div>
-              </div>
-            </div>
+                    <Button
+  primary
+  onClick={() => runBatchGenerate()}
+  disabled={selectedMany.length === 0 || generating}
+>
+  {generating ? <Spinner size="small" /> : `Batch Generate (${selectedMany.length})`}
+</Button>
 
-            {/* RESULTS */}
-            {generatedContent && (
-              <div className="results-card">
-                <div className="results-header">
-                  <div className="results-title">
-                    <h2>Results</h2>
-                    <span className="ai-label">AI Generated</span>
-                  </div>
+                  </InlineStack>
+                </BlockStack>
+              </Card>
 
-                  <button
-                    className="copy-btn"
-                    onClick={() => navigator.clipboard.writeText(generatedContent.description)}
-                  >
-                    <Copy size={14} /> Copy HTML
-                  </button>
-                </div>
+              {/* Results */}
+             {fetcher.data?.results && (
+  <Card>
+    <BlockStack gap="400">
+      <Text as="p" variant="headingMd">Batch Results</Text>
 
-                {/* Description (HTML) */}
-                <div
-                  className="results-description"
-                  dangerouslySetInnerHTML={{ __html: generatedContent.description }}
-                />
-
-                {/* Socials */}
-                {generatedContent.socials && (
-                  <div className="socials-section">
-                    <h3><Share2 size={14} /> Social Sidecar</h3>
-                    <div className="socials-grid">
-                      <div className="social-card">
-                        <div className="social-label">TWITTER / X</div>
-                        <p>{generatedContent.socials.twitter}</p>
-                      </div>
-                      <div className="social-card">
-                        <div className="social-label">INSTAGRAM</div>
-                        <p>{generatedContent.socials.instagram}</p>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                <div className="results-footer">
-                  <button
-                    onClick={handleSave}
-                    disabled={isSaving}
-                    className="save-btn"
-                  >
-                    {isSaving ? <LoadingSpinner /> : <Save size={16} />}
-                    <span>{isSaving ? "Publishing..." : "Save to Product"}</span>
-                  </button>
-                </div>
-              </div>
+      {fetcher.data.results.map((r: any) => (
+        <div key={r.id} className="bd-social-card">
+          <InlineStack align="space-between">
+            <Text as="p">{r.title}</Text>
+            {r.status === "ok" ? (
+              <Badge tone="success">Generated</Badge>
+            ) : (
+              <Badge tone="critical">Failed</Badge>
             )}
-          </div>
+          </InlineStack>
 
-          {/* RIGHT COLUMN */}
-          <div className="dashboard-sidebar">
-            <div className="info-card">
-              <h3>How it works</h3>
-              <p>This app analyzes your product's <strong>Metafields</strong> and <strong>Title</strong> to generate high-impact copy.</p>
-              <ul>
-                <li>Select a product</li>
-                <li>Choose your Vibe</li>
-                <li>Generate & Publish</li>
-              </ul>
+          {r.status === "ok" && (
+            <div
+              className="bd-results__description"
+              dangerouslySetInnerHTML={{ __html: r.description }}
+            />
+          )}
+
+          {r.error && (
+            <Text as="p" tone="critical">Error: {r.error}</Text>
+          )}
+        </div>
+      ))}
+    </BlockStack>
+  </Card>
+)}
+
             </div>
-            <div className="version-label">v1.3.0-simulation</div>
+
+            {/* ---------------- RIGHT PANEL ---------------- */}
+            <div>
+              <Card>
+                <BlockStack gap="300">
+                  <Text  as="p" variant="headingMd">How it works</Text>
+                  <Text as="p">1. Select a product</Text>
+                  <Text as="p">2. Configure vibe & format</Text>
+                  <Text as="p">3. Generate + Save</Text>
+                </BlockStack>
+              </Card>
+            </div>
+
           </div>
-
         </div>
-      </div>
 
-      {/* Toast */}
-      {toast && (
-        <div className="toast">
-          <Check size={16} className="toast-icon" />
-          <span>{toast}</span>
-        </div>
-      )}
-    </div>
+        {toast && (
+          <div className="bd-toast">
+            <Text as="p" variant="bodySm" tone="success">{toast}</Text>
+          </div>
+        )}
+      </Page>
+    </Frame>
   );
 }

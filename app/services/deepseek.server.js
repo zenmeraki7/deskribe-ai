@@ -1,139 +1,251 @@
-import Redis from 'ioredis';
+// app/services/deepseek.server.js
+import crypto from "crypto";
+import Redis from "ioredis";
+import { sanitizeHTML } from "../utils/sainitize.server.js";
 
-// Redis client for rate limiting and caching
-// Ensure REDIS_URL is in your .env (e.g., redis://localhost:6379)
-const redis = new Redis(process.env.REDIS_URL || 'redis://localhost:6379', {
-  retryStrategy: (times) => {
-    if (times > 3) return null; // Stop retrying after 3 attempts
-    return Math.min(times * 200, 1000); // Exponential backoff
-  },
-  lazyConnect: true, // Don't connect until first command
+/**
+ * DeepSeekService
+ * - Uses the DeepSeek OpenAI-compatible HTTP endpoint.
+ * - Caches results in Redis (if available).
+ * - Enforces per-shop rate limits and monthly usage tracking.
+ * - Parses messy AI responses and extracts JSON safely.
+ */
+
+// ---------- Config / Client ----------
+const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
+const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
+const DEEPSEEK_BASE = process.env.DEEPSEEK_BASE_URL ?? "https://api.deepseek.com";
+const RATE_LIMIT_PER_MIN = parseInt(process.env.MAX_REQUESTS_PER_MINUTE ?? "30", 10);
+const MONTHLY_LIMIT = parseInt(process.env.FREE_TIER_LIMIT ?? "150", 10);
+
+// Redis client (lazy connect)
+const redis = new Redis(REDIS_URL, {
+  maxRetriesPerRequest: 1,
+  enableReadyCheck: true,
+  lazyConnect: true,
+  retryStrategy: (times) => (times > 5 ? null : Math.min(times * 200, 2000)),
 });
 
-// Connect on startup
-redis.connect().catch(err => {
-  console.warn('⚠️  Redis connection failed (rate limiting disabled):', err.message);
+redis.connect().catch((err) => {
+  // Redis optional — we only warn and continue without caching/rate-limits.
+  console.warn("⚠ Redis connection failed (caching & rate-limits disabled):", err?.message ?? err);
 });
 
-export class DeepSeekService {
-  constructor() {
-    this.apiKey = process.env.DEEPSEEK_API_KEY;
-    this.baseUrl = 'https://api.deepseek.com';
-    this.model = 'deepseek-chat';
-    this.maxRetries = 3;
-    this.timeout = 30000; // 30 seconds
+// ---------- Utilities ----------
+const sha1 = (s) => crypto.createHash("sha1").update(String(s)).digest("hex").slice(0, 12);
+
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+
+function normalizeMetafields(product) {
+  // Accepts both array-of-strings or Shopify structure product.metafields.edges
+  try {
+    if (!product) return [];
+    if (Array.isArray(product.metafields)) return product.metafields;
+    const edges = product.metafields?.edges;
+    if (Array.isArray(edges)) {
+      return edges.map((e) => {
+        const node = e.node ?? e;
+        // try to represent key:value for prompt
+        if (typeof node.value === "string") return `${node.key}: ${node.value}`;
+        return `${node.key}: ${JSON.stringify(node.value)}`;
+      });
+    }
+  } catch (e) {
+    // ignore
   }
+  return [];
+}
 
-  /**
-   * Rate limiter: Check if shop can make request
-   */
-  async checkRateLimit(shop) {
-    if (!shop || redis.status !== 'ready') return; // Skip if no shop or Redis down
-    
-    try {
-      const key = `ratelimit:${shop}`;
-      const limit = parseInt(process.env.MAX_REQUESTS_PER_MINUTE) || 20;
-      
-      const count = await redis.incr(key);
-      if (count === 1) {
-        await redis.expire(key, 60); // 1 minute window
+function buildCacheKey({ productId, vibe, format, keywords, includeSocials }) {
+  const small = sha1(`${productId}|${vibe}|${format}|${keywords ?? ""}|${includeSocials}`);
+  return `deepseek:cache:${small}`;
+}
+
+function usageKey(shop) {
+  return `deepseek:usage:${shop}:${new Date().toISOString().slice(0, 7)}`;
+}
+
+function rateLimitKey(shop) {
+  return `deepseek:ratelimit:${shop}`;
+}
+
+// Try to extract JSON object from a noisy text response.
+// Looks for the first top-level {...} block and JSON.parse's it.
+function extractJsonFromText(text) {
+  if (!text || typeof text !== "string") throw new Error("Empty response");
+  // Remove common markdown fence wrappers
+  const cleaned = text.replace(/```(json)?/g, "").trim();
+
+  // If the whole thing is valid JSON, return it
+  try {
+    return JSON.parse(cleaned);
+  } catch {}
+
+  // Otherwise attempt a greedy search for the first {...} balanced braces block
+  const start = cleaned.indexOf("{");
+  if (start === -1) throw new Error("No JSON object found in AI response");
+
+  let depth = 0;
+  for (let i = start; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        const candidate = cleaned.slice(start, i + 1);
+        try {
+          return JSON.parse(candidate);
+        } catch (e) {
+          // continue searching if parse fails
+        }
       }
-      
-      if (count > limit) {
-        throw new Error(`Rate limit exceeded. Please wait a moment.`);
-      }
-      
-      return { remaining: limit - count, limit };
-    } catch (error) {
-      console.warn('Rate limit check failed:', error.message);
-      // Continue without rate limiting if Redis fails
     }
   }
 
-  /**
-   * Generate product description using DeepSeek
-   */
-  async generateDescription({ product, vibe, format, keywords, includeSocials, shop }) {
-    // 1. Check rate limit
-    await this.checkRateLimit(shop);
+  // fallback: try to find a JSON block using regex (non-perfect but helps)
+  const match = cleaned.match(/\{[\s\S]*\}/);
+  if (match) {
+    try {
+      return JSON.parse(match[0]);
+    } catch {}
+  }
 
-    // 2. Check cache first (Save money)
-    const cacheKey = this.getCacheKey({ productId: product.id, vibe, format, keywords, includeSocials });
-    
-    if (redis.status === 'ready') {
+  throw new Error("Could not extract valid JSON from AI response");
+}
+
+// ---------- DeepSeekService ----------
+export class DeepSeekService {
+  constructor(opts = {}) {
+    this.baseUrl = opts.baseUrl ?? DEEPSEEK_BASE;
+    this.apiKey = opts.apiKey ?? DEEPSEEK_API_KEY;
+    this.model = opts.model ?? "deepseek-chat";
+    this.maxRetries = opts.maxRetries ?? 3;
+    this.timeout = opts.timeout ?? 25_000;
+  }
+
+  // Rate limit check (per-shop). Returns an object { allowed, remaining }.
+  async checkRateLimit(shop) {
+    if (!shop) return { allowed: true, remaining: RATE_LIMIT_PER_MIN };
+    if (redis.status !== "ready") return { allowed: true, remaining: RATE_LIMIT_PER_MIN };
+
+    try {
+      const key = rateLimitKey(shop);
+      const count = await redis.incr(key);
+      if (count === 1) await redis.expire(key, 60);
+      if (count > RATE_LIMIT_PER_MIN) return { allowed: false, remaining: 0 };
+      return { allowed: true, remaining: RATE_LIMIT_PER_MIN - count };
+    } catch (err) {
+      console.warn("Rate limit check failed:", err?.message ?? err);
+      return { allowed: true, remaining: RATE_LIMIT_PER_MIN };
+    }
+  }
+
+  // Monthly usage check (per-shop). Returns { allowed, used, limit }.
+  async checkMonthlyLimit(shop) {
+    if (!shop) return { allowed: true, used: 0, limit: MONTHLY_LIMIT };
+    if (redis.status !== "ready") return { allowed: true, used: 0, limit: MONTHLY_LIMIT };
+
+    try {
+      const key = usageKey(shop);
+      const used = parseInt((await redis.get(key)) ?? "0", 10);
+      if (used >= MONTHLY_LIMIT) return { allowed: false, used, limit: MONTHLY_LIMIT };
+      return { allowed: true, used, limit: MONTHLY_LIMIT };
+    } catch (err) {
+      console.warn("Monthly usage check failed:", err?.message ?? err);
+      return { allowed: true, used: 0, limit: MONTHLY_LIMIT };
+    }
+  }
+
+  // Increment monthly usage and set TTL to expire after the next month boundary
+  async incrementUsage(shop, increment = 1) {
+    if (!shop) return;
+    if (redis.status !== "ready") return;
+    try {
+      const key = usageKey(shop);
+      await redis.incrby(key, increment);
+      // set TTL to expire at the start of the next month + one month buffer
+      const now = new Date();
+      const next = new Date(now.getFullYear(), now.getMonth() + 2, 1);
+      const ttl = Math.floor((next.getTime() - now.getTime()) / 1000);
+      await redis.expire(key, ttl);
+    } catch (err) {
+      console.warn("incrementUsage failed:", err?.message ?? err);
+    }
+  }
+
+  // Main public entry: generate description + optional socials
+  async generateDescription({ product, vibe = "edgy", format = "paragraph", keywords = "", includeSocials = false, shop = null } = {}) {
+    // 1) enforce rate limit and monthly limit
+    const rl = await this.checkRateLimit(shop);
+    if (!rl.allowed) throw new Error("Rate limit exceeded. Try again shortly.");
+
+    const ml = await this.checkMonthlyLimit(shop);
+    if (!ml.allowed) throw new Error(`Monthly limit reached: ${ml.used}/${ml.limit}`);
+
+    // 2) cache lookup
+    const cacheKey = buildCacheKey({ productId: product?.id ?? "unknown", vibe, format, keywords, includeSocials });
+    if (redis.status === "ready") {
       try {
         const cached = await redis.get(cacheKey);
         if (cached) {
-          console.log(`✅ Cache hit for product ${product.id}`);
-          return JSON.parse(cached);
+          try {
+            return JSON.parse(cached);
+          } catch {}
         }
-      } catch (error) {
-        console.warn('Cache read failed:', error.message);
+      } catch (e) {
+        // ignore cache errors
       }
     }
 
-    // 3. Build prompt
+    // 3) build prompt
     const prompt = this.buildPrompt({ product, vibe, format, keywords, includeSocials });
 
-    // 4. Call DeepSeek API with retry logic
-    let lastError;
+    // 4) attempt generation with retries
+    let lastErr = null;
     for (let attempt = 1; attempt <= this.maxRetries; attempt++) {
       try {
-        const result = await this.callDeepSeekAPI(prompt);
-        
-        // Cache result for 24 hours
-        if (redis.status === 'ready') {
+        const result = await this._callDeepSeekHTTP(prompt);
+        // sanitize description
+        if (result?.description) result.description = sanitizeHTML(String(result.description));
+        // cache & increment usage
+        if (redis.status === "ready") {
           try {
-            await redis.setex(cacheKey, 86400, JSON.stringify(result));
-          } catch (error) {
-            console.warn('Cache write failed:', error.message);
-          }
+            await redis.setex(cacheKey, 60 * 60 * 24, JSON.stringify(result)); // 24h
+          } catch (e) {}
         }
-        
-        // Track usage stats
         if (shop) await this.incrementUsage(shop);
-
         return result;
-      } catch (error) {
-        lastError = error;
-        console.error(`❌ Attempt ${attempt}/${this.maxRetries} failed:`, error.message);
-        
-        if (attempt < this.maxRetries) {
-          // Exponential backoff: 1s, 2s, 4s
-          await this.sleep(1000 * Math.pow(2, attempt - 1));
-        }
+      } catch (err) {
+        lastErr = err;
+        // exponential backoff
+        if (attempt < this.maxRetries) await sleep(500 * attempt);
+        else break;
       }
     }
-    throw new Error(`Generation failed: ${lastError.message}`);
+
+    throw new Error(`Generation failed: ${lastErr?.message ?? "unknown error"}`);
   }
 
-  /**
-   * Call DeepSeek API
-   */
-  async callDeepSeekAPI(prompt) {
+  // Internal HTTP call to DeepSeek (OpenAI-compatible endpoint)
+  async _callDeepSeekHTTP(prompt) {
+    if (!this.apiKey) throw new Error("DeepSeek API key is not configured");
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const response = await fetch(`${this.baseUrl}/chat/completions`, {
-        method: 'POST',
+      const res = await fetch(`${this.baseUrl.replace(/\/$/, "")}/chat/completions`, {
+        method: "POST",
         headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${this.apiKey}`,
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${this.apiKey}`,
         },
         body: JSON.stringify({
           model: this.model,
           messages: [
-            {
-              role: 'system',
-              content: 'You are an expert e-commerce copywriter. Generate compelling product descriptions in the requested style and format. Return ONLY valid JSON with no markdown formatting.'
-            },
-            {
-              role: 'user',
-              content: prompt
-            }
+            { role: "system", content: "You are an expert e-commerce copywriter. Return valid JSON only." },
+            { role: "user", content: prompt },
           ],
-          temperature: 0.8, // Slightly higher for creativity
+          temperature: 0.7,
           max_tokens: 1500,
         }),
         signal: controller.signal,
@@ -141,187 +253,96 @@ export class DeepSeekService {
 
       clearTimeout(timeoutId);
 
-      if (!response.ok) {
-        const error = await response.text();
-        throw new Error(`DeepSeek API error (${response.status}): ${error}`);
+      if (!res.ok) {
+        const txt = await res.text().catch(() => "");
+        throw new Error(`DeepSeek HTTP ${res.status}: ${txt}`);
       }
 
-      const data = await response.json();
-      
-      if (!data.choices || !data.choices[0]) {
-        throw new Error('Invalid response from DeepSeek API');
-      }
+      const payload = await res.json().catch(async () => {
+        // If JSON parse fails, try to read text and extract possible JSON later
+        const txt = await res.text();
+        return { rawText: txt };
+      });
 
-      // Parse the JSON response
-      const content = data.choices[0].message.content;
-      return this.parseAIResponse(content);
+      // If the API returned a standard choices structure, extract text/answer:
+      // Support both response.choices[0].message.content and response.choices[0].text
+      let aiText = null;
+      if (payload?.choices?.[0]?.message?.content) aiText = payload.choices[0].message.content;
+      else if (payload?.choices?.[0]?.text) aiText = payload.choices[0].text;
+      else if (payload?.rawText) aiText = payload.rawText;
+      else if (typeof payload === "string") aiText = payload;
+      else aiText = JSON.stringify(payload);
 
-    } catch (error) {
-      if (error.name === 'AbortError') {
-        throw new Error('DeepSeek API request timed out');
-      }
-      throw error;
-    }
-  }
+      // Try to extract JSON from aiText
+      const parsed = extractJsonFromText(String(aiText));
+      // parsed expected shape: { description: "<p>..</p>", socials: {...} | null }
+      if (!parsed || typeof parsed !== "object") throw new Error("AI returned invalid JSON object");
 
-  /**
-   * Build the AI prompt based on product and settings
-   */
-  buildPrompt({ product, vibe, format, keywords, includeSocials }) {
-    const { title, description, metafields = [] } = product;
-    
-    // Vibe templates
-    const vibeInstructions = {
-      edgy: 'Write bold, confident copy that challenges the status quo. Use direct language. Focus on status and performance.',
-      minimalist: 'Write clean, concise copy focused on essential features. Avoid adjectives. Every word must earn its place.',
-      roast: 'Write brutally honest "Real Talk" copy. Compare this product favorably against inferior alternatives. Be persuasive but slightly aggressive.'
-    };
+      // ensure description exists (may be empty)
+      if (!("description" in parsed)) parsed.description = "";
+      // ensure socials presence
+      if (!("socials" in parsed)) parsed.socials = null;
 
-    const formatInstructions = {
-      paragraph: 'Write 2-3 compelling paragraphs in flowing prose using HTML <p> tags.',
-      bullets: 'Write 4-6 bullet points using HTML <ul><li><strong>Label:</strong> Description</li></ul> format.'
-    };
-
-    return `Generate a product description with the following requirements:
-PRODUCT CONTEXT:
-- Title: ${title}
-- Old Description: ${description || 'None'}
-- Technical Specs (Metafields): ${metafields.length > 0 ? metafields.join(', ') : 'None available'}
-
-STYLE REQUIREMENTS:
-- Vibe: ${vibeInstructions[vibe] || vibeInstructions.edgy}
-- Format: ${formatInstructions[format] || formatInstructions.paragraph}
-${keywords ? `- SEO Keywords to include naturally: ${keywords}` : ''}
-${includeSocials ? `- SOCIAL MEDIA: Also generate a Twitter/X post (max 280 chars) and an Instagram caption (2-3 lines with hashtags).` : ''}
-
-OUTPUT FORMAT (Strict JSON - no markdown, no code blocks):
-{
-  "description": "<p>Your HTML description here...</p>",
-  ${includeSocials ? '"socials": { "twitter": "...", "instagram": "..." }' : '"socials": null'}
-}
-Return ONLY the JSON object above. No explanations, no markdown code blocks, no backticks.`.trim();
-  }
-
-  /**
-   * Parse AI response and validate
-   */
-  parseAIResponse(content) {
-    try {
-      // Clean markdown code blocks if the AI adds them
-      let cleaned = content.trim();
-      if (cleaned.startsWith('```json')) {
-        cleaned = cleaned.replace(/^```json\s*/, '').replace(/\s*```$/, '');
-      } else if (cleaned.startsWith('```')) {
-        cleaned = cleaned.replace(/^```\s*/, '').replace(/\s*```$/, '');
-      }
-      
-      const parsed = JSON.parse(cleaned);
-      
-      if (!parsed.description) {
-        throw new Error('Missing description field');
-      }
-      
-      // Sanitize HTML
-      parsed.description = this.sanitizeHTML(parsed.description);
-      
       return parsed;
-    } catch (error) {
-      console.error('Failed to parse AI response:', content.substring(0, 200));
-      throw new Error(`Invalid AI response format: ${error.message}`);
+    } catch (err) {
+      if (err?.name === "AbortError") throw new Error("DeepSeek request timed out");
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
-  /**
-   * Basic HTML sanitization (Allow only safe tags)
-   */
-  sanitizeHTML(html) {
-    const allowedTags = ['p', 'br', 'strong', 'b', 'em', 'i', 'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4'];
-    // Basic regex-based sanitizer (Production tip: use 'dompurify' for more robust sanitization)
-    return html.replace(/<(?!\/?(p|br|strong|b|em|i|ul|ol|li|h[1-4])\b)[^>]+>/gi, '');
+  // Build a prompt optimized for returning strict JSON
+  buildPrompt({ product, vibe, format, keywords, includeSocials } = {}) {
+    const title = product?.title ?? "Untitled";
+    const oldDescription = (product?.description ?? "").replace(/\n/g, " ");
+    const metafieldsArray = normalizeMetafields(product);
+    const metafields = metafieldsArray.length ? metafieldsArray.join(", ") : "None";
+
+    const vibeMap = {
+      edgy: "Bold. Punchy. Minimal fluff.",
+      minimalist: "Ultra concise. Functional. No adjectives.",
+      roast: "Real Talk. Brutally honest. Persuasive, not rude.",
+    };
+
+    const formatMap = {
+      paragraph: "Return HTML paragraphs using <p> tags (2-3 short paragraphs).",
+      bullets: "Return an unordered list using <ul><li> ... </li></ul> with 4-6 concise bullets.",
+    };
+
+    // Strict JSON schema in the instructions, to encourage valid JSON-only output.
+    const instructions = [
+      `Title: ${title}`,
+      `Meta: ${metafields}`,
+      `Old Description: ${oldDescription || "None"}`,
+      `Tone: ${vibeMap[vibe] ?? vibeMap.edgy}`,
+      `Format: ${formatMap[format] ?? formatMap.paragraph}`,
+      keywords ? `SEO Keywords: ${keywords}` : "",
+      includeSocials ? "Also generate a 'socials' object with keys 'twitter' and 'instagram'." : "",
+      "",
+      "RETURN: Only valid JSON object with exactly these keys:",
+      `{
+  "description": "<p>HTML product description here...</p>",
+  "socials": { "twitter": "...", "instagram": "..." }  // or null
+}`,
+      "Do NOT include Markdown fenced code blocks. Do NOT include any explanation text. Just return JSON.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    return instructions;
   }
 
-  /**
-   * Generate cache key
-   */
-  getCacheKey({ productId, vibe, format, keywords, includeSocials }) {
-    // Create a deterministic key based on inputs
-    const keywordHash = keywords ? Buffer.from(keywords).toString('base64').substring(0, 8) : 'no';
-    return `cache:desc:${productId}:${vibe}:${format}:${keywordHash}:${includeSocials}`;
-  }
-
-  /**
-   * Sleep utility
-   */
-  sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-  }
-
-  /**
-   * Increment usage counter
-   */
-  async incrementUsage(shop) {
-    if (redis.status !== 'ready') return;
-    
+  // Fallback sanitizer if needed (kept minimal) — prefer sanitizeHTML import
+  sanitizeFallback(html) {
     try {
-      const key = `usage:${shop}:${new Date().toISOString().slice(0, 7)}`; // YYYY-MM
-      await redis.incr(key);
-      // Auto-expire at end of next month
-      const nextMonth = new Date();
-      nextMonth.setMonth(nextMonth.getMonth() + 2, 1);
-      const ttl = Math.floor((nextMonth - Date.now()) / 1000);
-      await redis.expire(key, ttl);
-    } catch (error) {
-      console.warn('Usage tracking failed:', error.message);
-    }
-  }
-
-  /**
-   * Get usage stats for a shop
-   */
-  async getUsageStats(shop) {
-    if (redis.status !== 'ready') {
-      return { used: 0, limit: 50 };
-    }
-    
-    try {
-      const key = `usage:${shop}:${new Date().toISOString().slice(0, 7)}`;
-      const count = await redis.get(key) || 0;
-      return {
-        used: parseInt(count),
-        limit: parseInt(process.env.FREE_TIER_LIMIT) || 50
-      };
-    } catch (error) {
-      console.warn('Failed to get usage stats:', error.message);
-      return { used: 0, limit: 50 };
-    }
-  }
-
-  /**
-   * Clear cache for a product (useful for manual refresh)
-   */
-  async clearCache(productId) {
-    if (redis.status !== 'ready') return;
-    
-    try {
-      const pattern = `cache:desc:${productId}:*`;
-      const keys = await redis.keys(pattern);
-      if (keys.length > 0) {
-        await redis.del(...keys);
-        console.log(`🗑️  Cleared ${keys.length} cache entries for ${productId}`);
-      }
-    } catch (error) {
-      console.warn('Cache clear failed:', error.message);
+      return sanitizeHTML(String(html));
+    } catch {
+      // last resort: strip tags (unsafe), but better than nothing
+      return String(html).replace(/<[^>]+>/g, "");
     }
   }
 }
 
-// Singleton export
+// Export a singleton
 export const deepseek = new DeepSeekService();
-
-// Graceful shutdown
-if (typeof process !== 'undefined') {
-  process.on('SIGTERM', async () => {
-    console.log('Closing Redis connection...');
-    await redis.quit();
-  });
-}
