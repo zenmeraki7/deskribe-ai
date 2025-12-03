@@ -1,4 +1,5 @@
-import React, { useState } from "react";
+// app/routes/_index.tsx
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Sparkles,
   Save,
@@ -49,19 +50,27 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   return json({ products: data.data?.products?.nodes ?? [] });
 };
 
-// Spinner
+// Small spinner (kept identical visually)
 const LoadingSpinner = () => (
-  <svg className="spinner" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+  <svg className="spinner" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" aria-hidden>
     <circle className="spinner-bg" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
     <path className="spinner-fg" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
   </svg>
 );
 
 export default function Dashboard() {
-  const PRODUCTS = useLoaderData<typeof loader>().products;
+  const PRODUCTS = useLoaderData<typeof loader>().products as Array<any>;
 
   const [selectedProduct, setSelectedProduct] = useState<any>(null);
+
+  // search + debounce state
   const [searchTerm, setSearchTerm] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+
+  useEffect(() => {
+    const id = setTimeout(() => setDebouncedSearch(searchTerm), 250);
+    return () => clearTimeout(id);
+  }, [searchTerm]);
 
   const [vibe, setVibe] = useState("edgy");
   const [format, setFormat] = useState("paragraph");
@@ -73,64 +82,91 @@ export default function Dashboard() {
   const [isSaving, setIsSaving] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  const handleProductSelect = (product: any) => {
+  // memoized filtered products to avoid recompute on every state change
+  const filteredProducts = useMemo(() => {
+    const q = debouncedSearch.trim().toLowerCase();
+    if (q === "") return PRODUCTS.slice(0, 5);
+    return PRODUCTS.filter((p) => p.title?.toLowerCase().includes(q));
+  }, [PRODUCTS, debouncedSearch]);
+
+  const handleProductSelect = useCallback((product: any) => {
     setSelectedProduct(product);
     setGeneratedContent(null);
-  };
+  }, []);
 
-  // Filtering logic
-  const filteredProducts = PRODUCTS.filter((p, index) => {
-    const match = p.title.toLowerCase().includes(searchTerm.toLowerCase());
-
-    // default: show first 5 if no search
-    if (searchTerm.trim() === "") return index < 5;
-
-    return match;
-  });
-
-  // Generate Mock Content
-  const handleGenerate = () => {
+  const handleGenerate = useCallback(async () => {
     if (!selectedProduct) return;
     setIsGenerating(true);
     setGeneratedContent(null);
 
-    setTimeout(() => {
-      const html =
-        format === "bullets"
-          ? `<ul>
-              <li><strong>Bold:</strong> This ${selectedProduct.title} features ${keywords || "premium specs"}.</li>
-              <li><strong>Design:</strong> Built for performance.</li>
-            </ul>`
-          : `<p>The ${selectedProduct.title} is designed with ${keywords || "high-quality materials"} for unbeatable value.</p>`;
+    try {
+      // In production: call the server action route to generate (use fetch/fetcher)
+      // Here we simulate by calling the server; replace with real POST to /generate
+      const body = new FormData();
+      body.set("actionType", "generate");
+      body.set("productId", selectedProduct.id);
+      body.set("vibe", vibe);
+      body.set("format", format);
+      body.set("keywords", keywords);
+      body.set("includeSocials", String(includeSocials));
 
-      const socials = includeSocials
-        ? {
-            twitter: `Just tried ${selectedProduct.title}. Game changer. 🚀`,
-            instagram: `Upgrade time.\n.\n#${vibe} #dailycarry`
-          }
-        : null;
-
-      setGeneratedContent({ description: html, socials });
+      const res = await fetch("/generate", { method: "POST", body });
+      const json = await res.json();
+      if (res.ok && json.status === "success") {
+        setGeneratedContent(json.data);
+      } else {
+        setToast(json.message || "Failed to generate content");
+        setTimeout(() => setToast(null), 2500);
+      }
+    } catch (err) {
+      console.error(err);
+      setToast("Generation failed");
+      setTimeout(() => setToast(null), 2500);
+    } finally {
       setIsGenerating(false);
-    }, 1500);
-  };
+    }
+  }, [selectedProduct, vibe, format, keywords, includeSocials]);
 
-  const handleSave = () => {
-    if (!generatedContent) return;
+  const handleSave = useCallback(async () => {
+    if (!generatedContent || !selectedProduct) return;
     setIsSaving(true);
 
-    setTimeout(() => {
+    try {
+      const body = new FormData();
+      body.set("actionType", "save");
+      body.set("productId", selectedProduct.id);
+      body.set("descriptionHtml", generatedContent.description);
+
+      const res = await fetch("/generate", { method: "POST", body });
+      const json = await res.json();
+      if (res.ok && json.status === "saved") {
+        setToast("Product updated successfully");
+      } else {
+        setToast(json.message || "Failed to save");
+      }
+    } catch (err) {
+      console.error(err);
+      setToast("Save failed");
+    } finally {
       setIsSaving(false);
-      setToast("Product updated successfully");
       setTimeout(() => setToast(null), 2500);
-    }, 1000);
-  };
+    }
+  }, [generatedContent, selectedProduct]);
+
+  const copyHtml = useCallback(async (html: string) => {
+    try {
+      await navigator.clipboard.writeText(html);
+      setToast("HTML copied");
+      setTimeout(() => setToast(null), 1800);
+    } catch {
+      setToast("Unable to copy");
+      setTimeout(() => setToast(null), 1800);
+    }
+  }, []);
 
   return (
     <div className="dashboard-container">
       <div className="dashboard-wrapper">
-
-        {/* Header */}
         <div className="dashboard-header">
           <div className="header-title">
             <Terminal className="header-icon" size={28} />
@@ -139,11 +175,7 @@ export default function Dashboard() {
         </div>
 
         <div className="dashboard-grid">
-
-          {/* LEFT COLUMN */}
           <div className="dashboard-main">
-
-            {/* 🟦 PRODUCT TABLE — replaces Target Product card */}
             <div className="product-table-card">
               <h2>Select a Product</h2>
 
@@ -153,9 +185,10 @@ export default function Dashboard() {
                 placeholder="Search products..."
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
+                aria-label="Search products"
               />
 
-              <table className="product-table">
+              <table className="product-table" role="table">
                 <thead>
                   <tr>
                     <th>Product</th>
@@ -169,16 +202,19 @@ export default function Dashboard() {
                       <td colSpan={2} className="no-results">No products found</td>
                     </tr>
                   ) : (
-                    filteredProducts.map((p) => (
-                      <tr
-                        key={p.id}
-                        className={`product-row ${selectedProduct?.id === p.id ? "selected-product-row" : ""}`}
-                        onClick={() => handleProductSelect(p)}
-                      >
-                        <td>{p.title}</td>
-                        <td>{p.metafields.edges.length}</td>
-                      </tr>
-                    ))
+                    filteredProducts.map((p) => {
+                      const mfCount = p.metafields?.edges?.length ?? (Array.isArray(p.metafields) ? p.metafields.length : 0);
+                      return (
+                        <tr
+                          key={p.id}
+                          className={`product-row ${selectedProduct?.id === p.id ? "selected-product-row" : ""}`}
+                          onClick={() => handleProductSelect(p)}
+                        >
+                          <td>{p.title}</td>
+                          <td>{mfCount}</td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -191,13 +227,9 @@ export default function Dashboard() {
               )}
             </div>
 
-            {/* CONFIGURATION */}
             <div className="config-card">
               <h2>Configuration</h2>
-
               <div className="config-options">
-
-                {/* Vibe */}
                 <div className="config-vibe">
                   <label>
                     <Sliders size={14} /> Vibe Check
@@ -208,6 +240,7 @@ export default function Dashboard() {
                         key={v}
                         className={`vibe-btn ${vibe === v ? "vibe-selected" : ""}`}
                         onClick={() => setVibe(v)}
+                        type="button"
                       >
                         {v === "roast" ? "Real Talk" : v}
                       </button>
@@ -215,7 +248,6 @@ export default function Dashboard() {
                   </div>
                 </div>
 
-                {/* Format + Keywords */}
                 <div className="config-format-keywords">
                   <div className="config-format">
                     <label>
@@ -227,6 +259,7 @@ export default function Dashboard() {
                         value={format}
                         onChange={(e) => setFormat(e.target.value)}
                         className="format-select"
+                        aria-label="Select format"
                       >
                         <option value="paragraph">Paragraph</option>
                         <option value="bullets">Bullet Points</option>
@@ -249,12 +282,14 @@ export default function Dashboard() {
                   </div>
                 </div>
 
-                {/* Socials + Generate */}
                 <div className="config-footer">
                   <label className="socials-checkbox">
                     <div
                       className={`checkbox ${includeSocials ? "checked" : ""}`}
                       onClick={() => setIncludeSocials(!includeSocials)}
+                      role="checkbox"
+                      aria-checked={includeSocials}
+                      tabIndex={0}
                     >
                       {includeSocials && <Check size={12} />}
                     </div>
@@ -265,6 +300,7 @@ export default function Dashboard() {
                     onClick={handleGenerate}
                     disabled={!selectedProduct || isGenerating}
                     className={`generate-btn ${!selectedProduct ? "disabled" : ""}`}
+                    type="button"
                   >
                     {isGenerating ? <LoadingSpinner /> : <Sparkles size={16} />}
                     <span>{isGenerating ? "Writing Copy..." : "Generate Content"}</span>
@@ -273,9 +309,8 @@ export default function Dashboard() {
               </div>
             </div>
 
-            {/* RESULTS */}
             {generatedContent && (
-              <div className="results-card">
+              <div className="results-card" aria-live="polite">
                 <div className="results-header">
                   <div className="results-title">
                     <h2>Results</h2>
@@ -284,19 +319,19 @@ export default function Dashboard() {
 
                   <button
                     className="copy-btn"
-                    onClick={() => navigator.clipboard.writeText(generatedContent.description)}
+                    onClick={() => copyHtml(generatedContent.description)}
+                    aria-label="Copy HTML"
+                    type="button"
                   >
                     <Copy size={14} /> Copy HTML
                   </button>
                 </div>
 
-                {/* Description (HTML) */}
                 <div
                   className="results-description"
                   dangerouslySetInnerHTML={{ __html: generatedContent.description }}
                 />
 
-                {/* Socials */}
                 {generatedContent.socials && (
                   <div className="socials-section">
                     <h3><Share2 size={14} /> Social Sidecar</h3>
@@ -318,6 +353,7 @@ export default function Dashboard() {
                     onClick={handleSave}
                     disabled={isSaving}
                     className="save-btn"
+                    type="button"
                   >
                     {isSaving ? <LoadingSpinner /> : <Save size={16} />}
                     <span>{isSaving ? "Publishing..." : "Save to Product"}</span>
@@ -327,7 +363,6 @@ export default function Dashboard() {
             )}
           </div>
 
-          {/* RIGHT COLUMN */}
           <div className="dashboard-sidebar">
             <div className="info-card">
               <h3>How it works</h3>
@@ -344,9 +379,8 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {/* Toast */}
       {toast && (
-        <div className="toast">
+        <div className="toast" role="status">
           <Check size={16} className="toast-icon" />
           <span>{toast}</span>
         </div>

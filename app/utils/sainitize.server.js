@@ -1,17 +1,13 @@
 // app/utils/sanitize.server.js
-
 import DOMPurify from "isomorphic-dompurify";
 import { JSDOM } from "jsdom";
 
-// Create a clean JSDOM window for DOMPurify to run server-side safely
 const window = new JSDOM("").window;
 const purify = DOMPurify(window);
 
-/**
- * Server-safe HTML sanitizer used across the backend.
- */
 export function sanitizeHTML(html) {
-  return purify.sanitize(html, {
+  if (!html) return "";
+  return purify.sanitize(String(html), {
     ALLOWED_TAGS: [
       "p",
       "br",

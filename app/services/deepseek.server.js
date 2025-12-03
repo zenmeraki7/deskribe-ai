@@ -1,24 +1,21 @@
 // app/services/deepseek.server.js
 import crypto from "crypto";
 import Redis from "ioredis";
-import { sanitizeHTML } from "../utils/sainitize.server.js";
+import { sanitizeHTML } from "../utils/sanitize.server.js"; // FIXED import path
 
 /**
  * DeepSeekService
- * - Uses the DeepSeek OpenAI-compatible HTTP endpoint.
- * - Caches results in Redis (if available).
- * - Enforces per-shop rate limits and monthly usage tracking.
- * - Parses messy AI responses and extracts JSON safely.
+ * - Uses DeepSeek HTTP endpoint (OpenAI-compatible).
+ * - Optional Redis caching (lazy connect).
+ * - Per-shop rate limits and monthly usage tracking.
  */
 
-// ---------- Config / Client ----------
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
 const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
 const DEEPSEEK_BASE = process.env.DEEPSEEK_BASE_URL ?? "https://api.deepseek.com";
 const RATE_LIMIT_PER_MIN = parseInt(process.env.MAX_REQUESTS_PER_MINUTE ?? "30", 10);
 const MONTHLY_LIMIT = parseInt(process.env.FREE_TIER_LIMIT ?? "150", 10);
 
-// Redis client (lazy connect)
 const redis = new Redis(REDIS_URL, {
   maxRetriesPerRequest: 1,
   enableReadyCheck: true,
@@ -26,18 +23,13 @@ const redis = new Redis(REDIS_URL, {
   retryStrategy: (times) => (times > 5 ? null : Math.min(times * 200, 2000)),
 });
 
-redis.connect().catch((err) => {
-  // Redis optional — we only warn and continue without caching/rate-limits.
-  console.warn("⚠ Redis connection failed (caching & rate-limits disabled):", err?.message ?? err);
-});
+// Do NOT call redis.connect() during module load — keep optional.
+// We'll attempt to connect lazily when we first need Redis.
 
-// ---------- Utilities ----------
 const sha1 = (s) => crypto.createHash("sha1").update(String(s)).digest("hex").slice(0, 12);
-
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
 function normalizeMetafields(product) {
-  // Accepts both array-of-strings or Shopify structure product.metafields.edges
   try {
     if (!product) return [];
     if (Array.isArray(product.metafields)) return product.metafields;
@@ -45,7 +37,6 @@ function normalizeMetafields(product) {
     if (Array.isArray(edges)) {
       return edges.map((e) => {
         const node = e.node ?? e;
-        // try to represent key:value for prompt
         if (typeof node.value === "string") return `${node.key}: ${node.value}`;
         return `${node.key}: ${JSON.stringify(node.value)}`;
       });
@@ -69,19 +60,17 @@ function rateLimitKey(shop) {
   return `deepseek:ratelimit:${shop}`;
 }
 
-// Try to extract JSON object from a noisy text response.
-// Looks for the first top-level {...} block and JSON.parse's it.
+// Extract JSON safely from AI text: prefer strict JSON block, fallback to naive parse
 function extractJsonFromText(text) {
   if (!text || typeof text !== "string") throw new Error("Empty response");
-  // Remove common markdown fence wrappers
   const cleaned = text.replace(/```(json)?/g, "").trim();
 
-  // If the whole thing is valid JSON, return it
+  // Direct JSON first
   try {
     return JSON.parse(cleaned);
   } catch {}
 
-  // Otherwise attempt a greedy search for the first {...} balanced braces block
+  // Greedy find balanced {...} block (stop after first reasonable block to avoid O(n^2))
   const start = cleaned.indexOf("{");
   if (start === -1) throw new Error("No JSON object found in AI response");
 
@@ -96,13 +85,13 @@ function extractJsonFromText(text) {
         try {
           return JSON.parse(candidate);
         } catch (e) {
-          // continue searching if parse fails
+          // try to continue searching if parse fails
         }
       }
     }
   }
 
-  // fallback: try to find a JSON block using regex (non-perfect but helps)
+  // final fallback: regex match
   const match = cleaned.match(/\{[\s\S]*\}/);
   if (match) {
     try {
@@ -113,7 +102,6 @@ function extractJsonFromText(text) {
   throw new Error("Could not extract valid JSON from AI response");
 }
 
-// ---------- DeepSeekService ----------
 export class DeepSeekService {
   constructor(opts = {}) {
     this.baseUrl = opts.baseUrl ?? DEEPSEEK_BASE;
@@ -123,10 +111,20 @@ export class DeepSeekService {
     this.timeout = opts.timeout ?? 25_000;
   }
 
-  // Rate limit check (per-shop). Returns an object { allowed, remaining }.
+  async _ensureRedis() {
+    if (redis.status === "ready") return true;
+    try {
+      await redis.connect();
+      return true;
+    } catch (err) {
+      console.warn("Redis unavailable:", err?.message ?? err);
+      return false;
+    }
+  }
+
   async checkRateLimit(shop) {
     if (!shop) return { allowed: true, remaining: RATE_LIMIT_PER_MIN };
-    if (redis.status !== "ready") return { allowed: true, remaining: RATE_LIMIT_PER_MIN };
+    if (!(await this._ensureRedis())) return { allowed: true, remaining: RATE_LIMIT_PER_MIN };
 
     try {
       const key = rateLimitKey(shop);
@@ -140,10 +138,9 @@ export class DeepSeekService {
     }
   }
 
-  // Monthly usage check (per-shop). Returns { allowed, used, limit }.
   async checkMonthlyLimit(shop) {
     if (!shop) return { allowed: true, used: 0, limit: MONTHLY_LIMIT };
-    if (redis.status !== "ready") return { allowed: true, used: 0, limit: MONTHLY_LIMIT };
+    if (!(await this._ensureRedis())) return { allowed: true, used: 0, limit: MONTHLY_LIMIT };
 
     try {
       const key = usageKey(shop);
@@ -156,14 +153,12 @@ export class DeepSeekService {
     }
   }
 
-  // Increment monthly usage and set TTL to expire after the next month boundary
   async incrementUsage(shop, increment = 1) {
     if (!shop) return;
-    if (redis.status !== "ready") return;
+    if (!(await this._ensureRedis())) return;
     try {
       const key = usageKey(shop);
       await redis.incrby(key, increment);
-      // set TTL to expire at the start of the next month + one month buffer
       const now = new Date();
       const next = new Date(now.getFullYear(), now.getMonth() + 2, 1);
       const ttl = Math.floor((next.getTime() - now.getTime()) / 1000);
@@ -173,18 +168,16 @@ export class DeepSeekService {
     }
   }
 
-  // Main public entry: generate description + optional socials
   async generateDescription({ product, vibe = "edgy", format = "paragraph", keywords = "", includeSocials = false, shop = null } = {}) {
-    // 1) enforce rate limit and monthly limit
     const rl = await this.checkRateLimit(shop);
     if (!rl.allowed) throw new Error("Rate limit exceeded. Try again shortly.");
 
     const ml = await this.checkMonthlyLimit(shop);
     if (!ml.allowed) throw new Error(`Monthly limit reached: ${ml.used}/${ml.limit}`);
 
-    // 2) cache lookup
     const cacheKey = buildCacheKey({ productId: product?.id ?? "unknown", vibe, format, keywords, includeSocials });
-    if (redis.status === "ready") {
+    const haveRedis = await this._ensureRedis();
+    if (haveRedis) {
       try {
         const cached = await redis.get(cacheKey);
         if (cached) {
@@ -197,36 +190,30 @@ export class DeepSeekService {
       }
     }
 
-    // 3) build prompt
     const prompt = this.buildPrompt({ product, vibe, format, keywords, includeSocials });
 
-    // 4) attempt generation with retries
     let lastErr = null;
     for (let attempt = 1; attempt <= this.maxRetries; attempt++) {
       try {
         const result = await this._callDeepSeekHTTP(prompt);
-        // sanitize description
+
         if (result?.description) result.description = sanitizeHTML(String(result.description));
-        // cache & increment usage
-        if (redis.status === "ready") {
+        if (haveRedis) {
           try {
-            await redis.setex(cacheKey, 60 * 60 * 24, JSON.stringify(result)); // 24h
+            await redis.setex(cacheKey, 60 * 60 * 24, JSON.stringify(result));
           } catch (e) {}
         }
         if (shop) await this.incrementUsage(shop);
         return result;
       } catch (err) {
         lastErr = err;
-        // exponential backoff
         if (attempt < this.maxRetries) await sleep(500 * attempt);
-        else break;
       }
     }
 
     throw new Error(`Generation failed: ${lastErr?.message ?? "unknown error"}`);
   }
 
-  // Internal HTTP call to DeepSeek (OpenAI-compatible endpoint)
   async _callDeepSeekHTTP(prompt) {
     if (!this.apiKey) throw new Error("DeepSeek API key is not configured");
     const controller = new AbortController();
@@ -259,28 +246,20 @@ export class DeepSeekService {
       }
 
       const payload = await res.json().catch(async () => {
-        // If JSON parse fails, try to read text and extract possible JSON later
         const txt = await res.text();
         return { rawText: txt };
       });
 
-      // If the API returned a standard choices structure, extract text/answer:
-      // Support both response.choices[0].message.content and response.choices[0].text
       let aiText = null;
       if (payload?.choices?.[0]?.message?.content) aiText = payload.choices[0].message.content;
       else if (payload?.choices?.[0]?.text) aiText = payload.choices[0].text;
       else if (payload?.rawText) aiText = payload.rawText;
-      else if (typeof payload === "string") aiText = payload;
       else aiText = JSON.stringify(payload);
 
-      // Try to extract JSON from aiText
       const parsed = extractJsonFromText(String(aiText));
-      // parsed expected shape: { description: "<p>..</p>", socials: {...} | null }
-      if (!parsed || typeof parsed !== "object") throw new Error("AI returned invalid JSON object");
 
-      // ensure description exists (may be empty)
+      if (!parsed || typeof parsed !== "object") throw new Error("AI returned invalid JSON object");
       if (!("description" in parsed)) parsed.description = "";
-      // ensure socials presence
       if (!("socials" in parsed)) parsed.socials = null;
 
       return parsed;
@@ -292,7 +271,6 @@ export class DeepSeekService {
     }
   }
 
-  // Build a prompt optimized for returning strict JSON
   buildPrompt({ product, vibe, format, keywords, includeSocials } = {}) {
     const title = product?.title ?? "Untitled";
     const oldDescription = (product?.description ?? "").replace(/\n/g, " ");
@@ -310,7 +288,6 @@ export class DeepSeekService {
       bullets: "Return an unordered list using <ul><li> ... </li></ul> with 4-6 concise bullets.",
     };
 
-    // Strict JSON schema in the instructions, to encourage valid JSON-only output.
     const instructions = [
       `Title: ${title}`,
       `Meta: ${metafields}`,
@@ -326,23 +303,10 @@ export class DeepSeekService {
   "socials": { "twitter": "...", "instagram": "..." }  // or null
 }`,
       "Do NOT include Markdown fenced code blocks. Do NOT include any explanation text. Just return JSON.",
-    ]
-      .filter(Boolean)
-      .join("\n");
+    ].filter(Boolean).join("\n");
 
     return instructions;
   }
-
-  // Fallback sanitizer if needed (kept minimal) — prefer sanitizeHTML import
-  sanitizeFallback(html) {
-    try {
-      return sanitizeHTML(String(html));
-    } catch {
-      // last resort: strip tags (unsafe), but better than nothing
-      return String(html).replace(/<[^>]+>/g, "");
-    }
-  }
 }
 
-// Export a singleton
 export const deepseek = new DeepSeekService();
